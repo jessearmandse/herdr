@@ -178,9 +178,21 @@ pub(crate) struct RawInputByteFramer {
     host_color_replies_awaited: u8,
     held_pending_color_esc: bool,
     host_color_scheme_change_tracking: bool,
+    pending_paste_len: usize,
+    pending_paste_idle_flushes: u32,
 }
 
 const HOST_COLOR_QUERY_REPLIES: u8 = 2;
+
+/// Number of consecutive idle flushes (~10ms each) a bracketed paste may stay
+/// pending, without growing, before we stop waiting for its terminator. Some
+/// Windows terminals (WezTerm, Alacritty, Ghostty-over-SSH) deliver the
+/// `\x1b[201~` end marker through win32 key records that the decoder never
+/// reassembles into the literal terminator; without a cap the framer buffers
+/// every later keystroke forever and the client appears frozen (#858).
+/// ~100 * 10ms ≈ 1s: long enough that an actively streaming paste never trips
+/// it (each new chunk resets the counter), short enough to recover promptly.
+const PENDING_PASTE_IDLE_FLUSH_LIMIT: u32 = 100;
 
 impl RawInputByteFramer {
     pub(crate) fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
@@ -235,10 +247,36 @@ impl RawInputByteFramer {
         if self.buffer.starts_with(BRACKETED_PASTE_START)
             && find_subsequence(&self.buffer, BRACKETED_PASTE_END).is_none()
         {
-            tracing::trace!(
+            if self.buffer.len() == self.pending_paste_len {
+                self.pending_paste_idle_flushes =
+                    self.pending_paste_idle_flushes.saturating_add(1);
+            } else {
+                self.pending_paste_len = self.buffer.len();
+                self.pending_paste_idle_flushes = 0;
+            }
+
+            if self.pending_paste_idle_flushes < PENDING_PASTE_IDLE_FLUSH_LIMIT {
+                tracing::trace!(
+                    len = self.buffer.len(),
+                    "waiting for bracketed paste terminator"
+                );
+                return chunks;
+            }
+
+            // The terminator never arrived (see PENDING_PASTE_IDLE_FLUSH_LIMIT).
+            // Complete the paste ourselves so the buffered bytes are released as
+            // a single paste instead of freezing the client forever (#858). At
+            // worst the recovered text is missing a trailing fragment; that is
+            // far better than an unrecoverable hang.
+            tracing::warn!(
                 len = self.buffer.len(),
-                "waiting for bracketed paste terminator"
+                "bracketed paste terminator missing after timeout; flushing buffered paste to recover"
             );
+            self.pending_paste_len = 0;
+            self.pending_paste_idle_flushes = 0;
+            let mut recovered = std::mem::take(&mut self.buffer);
+            recovered.extend_from_slice(BRACKETED_PASTE_END);
+            chunks.push(recovered);
             return chunks;
         }
 
@@ -1458,6 +1496,57 @@ mod tests {
             panic!("expected paste");
         };
         assert_eq!(text, "hello\nworld");
+    }
+
+    #[test]
+    fn stalled_bracketed_paste_recovers_after_idle_limit() {
+        // Reproduces #858: the paste start arrives but its terminator never
+        // does (as when a terminal delivers \x1b[201~ as win32 key records the
+        // decoder can't reassemble). Without the safety valve every later
+        // keystroke is swallowed forever; with it the buffered text is released.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[200~hello world").is_empty());
+
+        let mut recovered = None;
+        for _ in 0..=(PENDING_PASTE_IDLE_FLUSH_LIMIT + 1) {
+            for event in framer.flush_timeout() {
+                if let RawInputEvent::Paste(text) = event {
+                    assert!(recovered.is_none(), "paste recovered more than once");
+                    recovered = Some(text);
+                }
+            }
+        }
+        assert_eq!(recovered.as_deref(), Some("hello world"));
+
+        // The buffer is drained, so subsequent input flows normally again.
+        let events = framer.push(b"a");
+        assert_eq!(events.len(), 1);
+        assert_raw_key(
+            events.into_iter().next().unwrap(),
+            KeyCode::Char('a'),
+            KeyModifiers::empty(),
+        );
+    }
+
+    #[test]
+    fn slow_bracketed_paste_completes_without_premature_recovery() {
+        // An in-flight paste that idles for a while (but under the limit) must
+        // still complete correctly once more payload and the terminator arrive,
+        // because incoming bytes reset the stall counter.
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[200~hello").is_empty());
+
+        for _ in 0..(PENDING_PASTE_IDLE_FLUSH_LIMIT / 2) {
+            assert!(framer.flush_timeout().is_empty());
+        }
+
+        assert!(framer.push(b" world").is_empty());
+        let events = framer.push(b"\x1b[201~");
+        assert_eq!(events.len(), 1);
+        let RawInputEvent::Paste(text) = &events[0] else {
+            panic!("expected paste");
+        };
+        assert_eq!(text, "hello world");
     }
 
     #[test]
