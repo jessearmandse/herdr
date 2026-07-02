@@ -32,6 +32,20 @@ const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// directory where the user ran `herdr`.
 pub(crate) const STARTUP_CWD_ENV_VAR: &str = "HERDR_STARTUP_CWD";
 
+/// Base Windows `CreateProcess` flags for the detached server daemon:
+/// `DETACHED_PROCESS` (no inherited console) | `CREATE_NEW_PROCESS_GROUP`
+/// (isolated from the parent's Ctrl+C/Ctrl+Break).
+#[cfg(windows)]
+const WINDOWS_DAEMON_BASE_CREATION_FLAGS: u32 = 0x0000_0008 | 0x0000_0200;
+
+/// `CREATE_BREAKAWAY_FROM_JOB` — removes the daemon from the parent's job
+/// object. Windows OpenSSH runs each session's processes in a job created with
+/// `KILL_ON_JOB_CLOSE`, so without breakaway the server is killed when the SSH
+/// connection ends. Requires the job to permit breakaway; if it doesn't,
+/// `CreateProcess` fails with `ACCESS_DENIED` and the caller retries without it.
+#[cfg(windows)]
+const WINDOWS_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
 // ---------------------------------------------------------------------------
 // Server detection
 // ---------------------------------------------------------------------------
@@ -196,15 +210,58 @@ pub fn spawn_server_daemon() -> io::Result<u32> {
 
     info!(exe = %exe.display(), "spawning server daemon");
 
-    let mut command = build_server_daemon_command(exe);
+    #[cfg(windows)]
+    {
+        return spawn_server_daemon_windows(exe);
+    }
 
+    #[cfg(not(windows))]
+    {
+        let mut command = build_server_daemon_command(exe);
+        let child = command.spawn().map_err(|err: io::Error| {
+            io::Error::new(err.kind(), format!("failed to spawn herdr server: {err}"))
+        })?;
+        let pid = child.id();
+        info!(pid, "server daemon spawned");
+        Ok(pid)
+    }
+}
+
+/// Spawns the Windows server daemon, breaking it out of the parent's job object
+/// when possible so it survives the SSH session (or client) ending.
+///
+/// Windows OpenSSH runs each session in a job created with `KILL_ON_JOB_CLOSE`;
+/// a plain child inherits that job and is killed when the connection drops. We
+/// first try to spawn with `CREATE_BREAKAWAY_FROM_JOB`; if the job forbids
+/// breakaway, `CreateProcess` fails with `ACCESS_DENIED`, so we fall back to a
+/// plain detached spawn rather than failing to start the server at all.
+#[cfg(windows)]
+fn spawn_server_daemon_windows(exe: PathBuf) -> io::Result<u32> {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = build_server_daemon_command(exe.clone());
+    command.creation_flags(WINDOWS_DAEMON_BASE_CREATION_FLAGS | WINDOWS_CREATE_BREAKAWAY_FROM_JOB);
+    match command.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            info!(pid, breakaway = true, "server daemon spawned");
+            return Ok(pid);
+        }
+        Err(err) => {
+            info!(
+                error = %err,
+                "job-object breakaway spawn failed; retrying without breakaway"
+            );
+        }
+    }
+
+    let mut command = build_server_daemon_command(exe);
+    command.creation_flags(WINDOWS_DAEMON_BASE_CREATION_FLAGS);
     let child = command.spawn().map_err(|err: io::Error| {
         io::Error::new(err.kind(), format!("failed to spawn herdr server: {err}"))
     })?;
-
     let pid = child.id();
-    info!(pid, "server daemon spawned");
-
+    info!(pid, breakaway = false, "server daemon spawned");
     Ok(pid)
 }
 
@@ -216,6 +273,12 @@ fn build_server_daemon_command(exe: PathBuf) -> Command {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // Detach the daemon from the launching session's console/terminal. On unix
+    // this is `setsid()`; on Windows it sets DETACHED_PROCESS. On Windows the
+    // actual spawn path (`spawn_server_daemon_windows`) re-sets the creation
+    // flags to also isolate the process group and break out of the parent's job
+    // object, so this base detach only applies when the command is built and
+    // spawned directly (e.g. on unix).
     crate::platform::detach_server_daemon_command(&mut command);
 
     match std::env::current_dir() {
