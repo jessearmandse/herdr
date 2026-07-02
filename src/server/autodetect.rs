@@ -224,6 +224,23 @@ fn build_server_daemon_command(exe: PathBuf) -> Command {
         // and doesn't receive SIGHUP when the client's terminal closes.
         command.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Detach the daemon from the client's console. Over SSH the client's
+        // console is a ConPTY; when the connection drops, sshd tears the ConPTY
+        // down and Windows delivers the console's Ctrl+C / close events to every
+        // process still attached to it — which would otherwise stop the server.
+        // DETACHED_PROCESS gives the daemon no console at all, and
+        // CREATE_NEW_PROCESS_GROUP isolates it from Ctrl+C/Ctrl+Break sent to the
+        // parent's group, so it survives a client (or SSH) disconnect. This is the
+        // Windows analogue of the unix `process_group(0)` above. The server is
+        // headless and creates its panes' pseudoconsoles via CreatePseudoConsole,
+        // so it needs no console of its own.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
 
     match std::env::current_dir() {
         Ok(cwd) => {
