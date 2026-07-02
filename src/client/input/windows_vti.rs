@@ -200,10 +200,6 @@ struct WindowsInputPump {
 enum PlatformInputItem {
     Bytes(Vec<u8>),
     Semantic(crate::protocol::ClientInputEvent),
-    PasteAwareBytes {
-        paste_bytes: Vec<u8>,
-        raw_bytes: Vec<u8>,
-    },
     PasteAwareKey {
         bytes: Vec<u8>,
         events: Vec<crate::protocol::ClientInputEvent>,
@@ -218,7 +214,6 @@ struct WindowsWin32InputModeFramer {
 enum WindowsWin32InputModeItem {
     Bytes(Vec<u8>),
     Key {
-        bytes: Vec<u8>,
         record: WindowsKeyRecord,
     },
 }
@@ -233,16 +228,6 @@ impl WindowsInputPump {
                 let mut events = Self::raw_events_to_client_events(self.framer.flush_timeout());
                 events.push(event);
                 events
-            }
-            PlatformInputItem::PasteAwareBytes {
-                paste_bytes,
-                raw_bytes,
-            } => {
-                if self.framer.has_pending_bracketed_paste() {
-                    Self::raw_events_to_client_events(self.framer.push(&paste_bytes))
-                } else {
-                    Self::raw_events_to_client_events(self.framer.push(&raw_bytes))
-                }
             }
             PlatformInputItem::PasteAwareKey { bytes, events } => {
                 if self.framer.has_pending_bracketed_paste() {
@@ -414,15 +399,20 @@ impl WindowsInputMapper {
                 WindowsWin32InputModeItem::Bytes(bytes) => {
                     items.push(PlatformInputItem::Bytes(bytes))
                 }
-                WindowsWin32InputModeItem::Key { bytes, record } => {
+                WindowsWin32InputModeItem::Key { record } => {
                     if let Some(raw_bytes) = self.win32_input_mode_key_record_raw_bytes(record) {
-                        items.push(PlatformInputItem::PasteAwareBytes {
-                            paste_bytes: bytes,
-                            raw_bytes,
-                        });
+                        // Decode the record to its real bytes for both the raw stream and
+                        // the paste payload. Terminals in win32-input-mode (WezTerm,
+                        // Alacritty, Ghostty-over-SSH) wrap the bracketed-paste terminator
+                        // `\x1b[201~` in win32 key records; decoding here reassembles the
+                        // literal terminator so the paste completes instead of hanging (#858).
+                        items.push(PlatformInputItem::Bytes(raw_bytes));
                     } else {
+                        // Inside a paste, contribute the record's decoded character payload
+                        // (not the raw `\x1b[..;_` encoding) so pasted text stays clean.
+                        let paste_bytes = self.paste_payload_bytes_for_key(record).unwrap_or_default();
                         items.push(PlatformInputItem::PasteAwareKey {
-                            bytes,
+                            bytes: paste_bytes,
                             events: self.translate_semantic_key_events(record),
                         })
                     }
@@ -761,12 +751,8 @@ impl WindowsWin32InputModeFramer {
             if self.buffer[cursor] == b'_' {
                 let bytes = self.buffer[..=cursor].to_vec();
                 let body = String::from_utf8_lossy(&self.buffer[2..cursor]);
-                let item = parse_win32_input_mode_key_record(&body).map(|record| {
-                    WindowsWin32InputModeItem::Key {
-                        bytes: bytes.clone(),
-                        record,
-                    }
-                });
+                let item = parse_win32_input_mode_key_record(&body)
+                    .map(|record| WindowsWin32InputModeItem::Key { record });
                 self.buffer.drain(..=cursor);
                 return Some(item.unwrap_or(WindowsWin32InputModeItem::Bytes(bytes)));
             }
@@ -1510,7 +1496,9 @@ mod tests {
     }
 
     #[test]
-    fn vti_win32_input_mode_sequence_inside_bracketed_paste_stays_payload() {
+    fn vti_win32_input_mode_sequence_inside_bracketed_paste_decodes_payload() {
+        // A win32-input-mode key record embedded in a paste is decoded to its
+        // character payload (here shift+Enter -> `\r`), not left as raw `\x1b[..;_`.
         let records = "\x1b[200~alpha\x1b[13;28;13;1;16;1_bravo\x1b[201~"
             .chars()
             .map(key_char);
@@ -1518,13 +1506,13 @@ mod tests {
         assert_eq!(
             translate(records),
             vec![crate::protocol::ClientInputEvent::Paste {
-                text: "alpha\x1b[13;28;13;1;16;1_bravo".into(),
+                text: "alpha\rbravo".into(),
             }]
         );
     }
 
     #[test]
-    fn vti_win32_input_mode_raw_sequence_inside_bracketed_paste_stays_payload() {
+    fn vti_win32_input_mode_raw_sequence_inside_bracketed_paste_decodes_payload() {
         let records = "\x1b[200~alpha\x1b[0;0;97;1;0;1_bravo\x1b[201~"
             .chars()
             .map(key_char);
@@ -1532,7 +1520,23 @@ mod tests {
         assert_eq!(
             translate(records),
             vec![crate::protocol::ClientInputEvent::Paste {
-                text: "alpha\x1b[0;0;97;1;0;1_bravo".into(),
+                text: "alphaabravo".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn vti_win32_encoded_bracketed_paste_terminator_completes_paste() {
+        // Regression for #858: WezTerm/Alacritty/Ghostty-over-SSH deliver the whole
+        // paste — start marker, body, AND the `\x1b[201~` terminator — as win32 key
+        // records. Decoding must reassemble the literal terminator so the paste
+        // completes with clean text instead of hanging until the safety valve.
+        let records = win32_input_mode_encoded_raw_bytes(b"\x1b[200~hello\x1b[201~");
+
+        assert_eq!(
+            translate(records),
+            vec![crate::protocol::ClientInputEvent::Paste {
+                text: "hello".into(),
             }]
         );
     }
