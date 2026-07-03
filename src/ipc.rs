@@ -60,16 +60,100 @@ pub(crate) fn bind_local_listener(path: &Path) -> io::Result<LocalListener> {
     #[cfg(windows)]
     {
         use interprocess::local_socket::{prelude::*, GenericNamespaced, ListenerOptions};
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
 
         let name = path.to_string_lossy().to_string();
         let name = name.to_ns_name::<GenericNamespaced>()?;
-        let listener = ListenerOptions::new()
-            .name(name)
-            .reclaim_name(false)
-            .create_sync()?;
+        let mut options = ListenerOptions::new().name(name).reclaim_name(false);
+
+        // Windows' default security descriptor for a named pipe grants full access
+        // only to SYSTEM and Administrators; everyone else gets read-only. A named
+        // pipe needs read+write to connect, so a non-elevated process — even the
+        // same user in another logon session — is denied (`os error 5`). This
+        // surfaces when a server started by an elevated SSH session is reattached
+        // from a Medium-integrity local desktop session. Grant the owning user
+        // full access so any session/elevation of the same user can connect.
+        match current_user_pipe_security_descriptor() {
+            Ok(sd) => options = options.security_descriptor(sd),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to build pipe security descriptor; falling back to \
+                     the OS default (cross-session/non-elevated attach may fail)"
+                );
+            }
+        }
+
+        let listener = options.create_sync()?;
         fs::write(path, windows_socket_marker())?;
         Ok(listener)
     }
+}
+
+/// Builds a security descriptor granting the current user (plus SYSTEM and the
+/// Administrators group) full access to the server's named pipe, replacing the
+/// restrictive OS default. See `bind_local_listener` for why this is needed.
+#[cfg(windows)]
+fn current_user_pipe_security_descriptor(
+) -> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+
+    let sid = current_user_sid_string()?;
+    // Protected DACL: SYSTEM, Administrators, and the owning user, each full access.
+    let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
+    let wide = widestring::U16CString::from_str(&sddl).map_err(io::Error::other)?;
+    SecurityDescriptor::deserialize(wide.as_ucstr())
+}
+
+/// Returns the current process token's user SID in string form (e.g. `S-1-5-…`).
+#[cfg(windows)]
+fn current_user_sid_string() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = current_user_sid_from_token(token);
+        CloseHandle(token);
+        result
+    }
+}
+
+#[cfg(windows)]
+unsafe fn current_user_sid_from_token(token: windows_sys::Win32::Foundation::HANDLE) -> io::Result<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+
+    // First call sizes the buffer (it is expected to fail with the required length).
+    let mut needed: u32 = 0;
+    GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), needed, &mut needed) == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+    let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+    if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut len = 0usize;
+    while *sid_ptr.add(len) != 0 {
+        len += 1;
+    }
+    let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+    LocalFree(sid_ptr.cast());
+    Ok(sid)
 }
 
 pub(crate) fn prepare_socket_path(
